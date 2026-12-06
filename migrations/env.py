@@ -2,10 +2,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 from app.config import settings
-from app.models.base import Base
-from app.models.user import User
-from app.models.workspace import Workspace
-from app.models.membership import Membership
+from app.models import Base
 
 
 config = context.config
