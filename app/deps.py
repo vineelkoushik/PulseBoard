@@ -1,5 +1,5 @@
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -28,9 +28,7 @@ def get_current_user(
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    user = db.scalar(
-        select(User).where(User.id == user_id)
-    )
+    user = db.scalar(select(User).where(User.id == user_id))
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -40,17 +38,36 @@ def get_current_user(
     return user
 def get_current_membership(
     current_user: User = Depends(get_current_user),
+    workspace_id: int | None = Header(default=None, alias="X-Workspace-ID"),
     db: Session = Depends(get_db),
 ) -> Membership:
+    if workspace_id is None:
+        memberships = db.scalars(
+            select(Membership).where(
+                Membership.user_id == current_user.id
+            ).order_by(Membership.id.asc())
+        ).all()
+        if not memberships:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User does not belong to a workspace",
+            )
+        if len(memberships) > 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="X-Workspace-ID header is required",
+            )
+        return memberships[0]
     membership = db.scalar(
-        select(Membership)
-        .where(Membership.user_id == current_user.id)
-        .order_by(Membership.id.asc())
+        select(Membership).where(
+            Membership.user_id == current_user.id,
+            Membership.workspace_id == workspace_id,
+        )
     )
     if membership is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="User does not belong to a workspace",
+            detail="User does not belong to the selected workspace",
         )
     return membership
 def get_current_workspace(
@@ -64,7 +81,6 @@ def get_current_workspace(
             detail="Workspace not found",
         )
     return workspace
-
 def require_admin(
     membership: Membership = Depends(get_current_membership),
 ) -> Membership:

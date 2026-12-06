@@ -1,0 +1,8 @@
+from pydantic import BaseModel, EmailStr
+class MemberCreate(BaseModel):
+    email: EmailStr
+class MemberResponse(BaseModel):
+    user_id: int
+    email: EmailStr
+    workspace_id: int
+    role: str
