@@ -1,14 +1,19 @@
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+
 from app.main import app
 from app.database import get_db
 from app.models.base import Base
 from app.models.monitor import Monitor
+from app.models.monitor_result import MonitorResult
 from app.models.workspace import Workspace
+
 
 @pytest.fixture
 def test_context():
@@ -40,6 +45,7 @@ def test_context():
     Base.metadata.drop_all(bind=engine)
     engine.dispose()
 
+
 def signup(client, email, workspace_name):
     response = client.post(
         "/auth/signup",
@@ -52,6 +58,7 @@ def signup(client, email, workspace_name):
     assert response.status_code == 201
     return response.json()
 
+
 def login(client, email):
     response = client.post(
         "/auth/login",
@@ -63,11 +70,13 @@ def login(client, email):
     assert response.status_code == 200
     return response.json()["access_token"]
 
+
 def auth_headers(token, workspace_id):
     return {
         "Authorization": f"Bearer {token}",
         "X-Workspace-ID": str(workspace_id),
     }
+
 
 def monitor_data(name="Test Monitor", interval=60):
     return {
@@ -79,12 +88,35 @@ def monitor_data(name="Test Monitor", interval=60):
         "expected_status": 200,
     }
 
+
 def create_monitor(client, headers, name="Test Monitor", interval=60):
     return client.post(
         "/monitors",
         json=monitor_data(name, interval),
         headers=headers,
     )
+
+
+def add_history_results(TestingSessionLocal, monitor_id, count=3):
+    with TestingSessionLocal() as db:
+        now = datetime.now(timezone.utc)
+        results = []
+
+        for number in range(count):
+            results.append(
+                MonitorResult(
+                    monitor_id=monitor_id,
+                    checked_at=now - timedelta(minutes=count - number),
+                    status_code=200 if number % 2 == 0 else None,
+                    response_time_ms=120 + number * 10 if number % 2 == 0 else None,
+                    is_success=number % 2 == 0,
+                    error_message=None if number % 2 == 0 else "Connection refused",
+                )
+            )
+
+        db.add_all(results)
+        db.commit()
+
 
 def test_monitor_crud(test_context):
     client, _ = test_context
@@ -126,6 +158,7 @@ def test_monitor_crud(test_context):
     )
     assert missing_response.status_code == 404
 
+
 def test_free_plan_monitor_limit(test_context):
     client, _ = test_context
     user = signup(client, "free@example.com", "Free Workspace")
@@ -148,6 +181,7 @@ def test_free_plan_monitor_limit(test_context):
     assert response.status_code == 403
     assert response.json()["detail"] == "Monitor limit reached for your plan"
 
+
 def test_free_plan_minimum_interval(test_context):
     client, _ = test_context
     user = signup(client, "interval@example.com", "Interval Workspace")
@@ -163,6 +197,7 @@ def test_free_plan_minimum_interval(test_context):
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Minimum interval for free plan is 60 seconds"
+
 
 def test_pro_plan_limits(test_context):
     client, TestingSessionLocal = test_context
@@ -202,6 +237,7 @@ def test_pro_plan_limits(test_context):
 
     assert response.status_code == 403
     assert response.json()["detail"] == "Monitor limit reached for your plan"
+
 
 def test_workspace_member_permissions_and_selection(test_context):
     client, _ = test_context
@@ -267,8 +303,9 @@ def test_workspace_member_permissions_and_selection(test_context):
     )
     assert invalid_workspace_response.status_code == 403
 
+
 def test_tenant_isolation(test_context):
-    client, _ = test_context
+    client, TestingSessionLocal = test_context
     admin_one = signup(client, "tenant1@example.com", "Tenant One")
     admin_two = signup(client, "tenant2@example.com", "Tenant Two")
 
@@ -282,11 +319,19 @@ def test_tenant_isolation(test_context):
     assert create_response.status_code == 201
     monitor_id = create_response.json()["id"]
 
+    add_history_results(TestingSessionLocal, monitor_id)
+
     get_response = client.get(
         f"/monitors/{monitor_id}",
         headers=headers_two,
     )
     assert get_response.status_code == 404
+
+    history_response = client.get(
+        f"/monitors/{monitor_id}/history",
+        headers=headers_two,
+    )
+    assert history_response.status_code == 404
 
     update_response = client.patch(
         f"/monitors/{monitor_id}",
@@ -304,3 +349,232 @@ def test_tenant_isolation(test_context):
     list_response = client.get("/monitors", headers=headers_two)
     assert list_response.status_code == 200
     assert list_response.json() == []
+
+
+def test_monitor_history_retrieval_and_ordering(test_context):
+    client, TestingSessionLocal = test_context
+    user = signup(client, "history@example.com", "History Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    create_response = create_monitor(client, headers)
+    monitor_id = create_response.json()["id"]
+
+    add_history_results(TestingSessionLocal, monitor_id)
+
+    response = client.get(
+        f"/monitors/{monitor_id}/history",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["monitor_id"] == monitor_id
+    assert data["total"] == 3
+    assert data["limit"] == 20
+    assert data["offset"] == 0
+    assert len(data["results"]) == 3
+
+    checked_at_values = [
+        result["checked_at"] for result in data["results"]
+    ]
+    assert checked_at_values == sorted(checked_at_values, reverse=True)
+
+
+def test_monitor_history_pagination(test_context):
+    client, TestingSessionLocal = test_context
+    user = signup(client, "pagination@example.com", "Pagination Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    create_response = create_monitor(client, headers)
+    monitor_id = create_response.json()["id"]
+
+    add_history_results(TestingSessionLocal, monitor_id, count=5)
+
+    first_response = client.get(
+        f"/monitors/{monitor_id}/history?limit=2&offset=0",
+        headers=headers,
+    )
+    second_response = client.get(
+        f"/monitors/{monitor_id}/history?limit=2&offset=2",
+        headers=headers,
+    )
+
+    assert first_response.status_code == 200
+    assert second_response.status_code == 200
+
+    first_data = first_response.json()
+    second_data = second_response.json()
+
+    assert first_data["total"] == 5
+    assert len(first_data["results"]) == 2
+    assert first_data["offset"] == 0
+
+    assert second_data["total"] == 5
+    assert len(second_data["results"]) == 2
+    assert second_data["offset"] == 2
+
+    first_ids = {result["id"] for result in first_data["results"]}
+    second_ids = {result["id"] for result in second_data["results"]}
+
+    assert first_ids.isdisjoint(second_ids)
+
+
+def test_monitor_history_empty(test_context):
+    client, _ = test_context
+    user = signup(client, "emptyhistory@example.com", "Empty History Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    create_response = create_monitor(client, headers)
+    monitor_id = create_response.json()["id"]
+
+    response = client.get(
+        f"/monitors/{monitor_id}/history",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["monitor_id"] == monitor_id
+    assert data["total"] == 0
+    assert data["results"] == []
+
+
+def test_monitor_history_invalid_monitor(test_context):
+    client, _ = test_context
+    user = signup(client, "invalidhistory@example.com", "Invalid History Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    response = client.get(
+        "/monitors/999/history",
+        headers=headers,
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Monitor not found"
+
+
+def test_monitor_uptime_calculation(test_context):
+    client, TestingSessionLocal = test_context
+    user = signup(client, "uptime@example.com", "Uptime Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    create_response = create_monitor(client, headers)
+    monitor_id = create_response.json()["id"]
+
+    add_history_results(TestingSessionLocal, monitor_id, count=3)
+
+    response = client.get(
+        f"/monitors/{monitor_id}/analytics/uptime",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["monitor_id"] == monitor_id
+    assert data["total_checks"] == 3
+    assert data["successful_checks"] == 2
+    assert data["failed_checks"] == 1
+    assert data["uptime_percentage"] == 66.67
+
+
+def test_monitor_uptime_all_checks_successful(test_context):
+    client, TestingSessionLocal = test_context
+    user = signup(client, "uptimeall@example.com", "Uptime All Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    create_response = create_monitor(client, headers)
+    monitor_id = create_response.json()["id"]
+
+    with TestingSessionLocal() as db:
+        now = datetime.now(timezone.utc)
+        db.add_all([
+            MonitorResult(
+                monitor_id=monitor_id,
+                checked_at=now - timedelta(minutes=2),
+                status_code=200,
+                response_time_ms=120,
+                is_success=True,
+                error_message=None,
+            ),
+            MonitorResult(
+                monitor_id=monitor_id,
+                checked_at=now - timedelta(minutes=1),
+                status_code=200,
+                response_time_ms=130,
+                is_success=True,
+                error_message=None,
+            ),
+        ])
+        db.commit()
+
+    response = client.get(
+        f"/monitors/{monitor_id}/analytics/uptime",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["total_checks"] == 2
+    assert data["successful_checks"] == 2
+    assert data["failed_checks"] == 0
+    assert data["uptime_percentage"] == 100.0
+
+
+def test_monitor_uptime_empty_history(test_context):
+    client, _ = test_context
+    user = signup(client, "uptimeempty@example.com", "Uptime Empty Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    create_response = create_monitor(client, headers)
+    monitor_id = create_response.json()["id"]
+
+    response = client.get(
+        f"/monitors/{monitor_id}/analytics/uptime",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["monitor_id"] == monitor_id
+    assert data["total_checks"] == 0
+    assert data["successful_checks"] == 0
+    assert data["failed_checks"] == 0
+    assert data["uptime_percentage"] is None
+
+
+def test_monitor_uptime_tenant_isolation(test_context):
+    client, TestingSessionLocal = test_context
+    admin_one = signup(client, "uptimetenant1@example.com", "Uptime Tenant One")
+    admin_two = signup(client, "uptimetenant2@example.com", "Uptime Tenant Two")
+
+    token_one = login(client, admin_one["email"])
+    token_two = login(client, admin_two["email"])
+
+    headers_one = auth_headers(token_one, admin_one["workspace_id"])
+    headers_two = auth_headers(token_two, admin_two["workspace_id"])
+
+    create_response = create_monitor(client, headers_one)
+    assert create_response.status_code == 201
+    monitor_id = create_response.json()["id"]
+
+    add_history_results(TestingSessionLocal, monitor_id)
+
+    response = client.get(
+        f"/monitors/{monitor_id}/analytics/uptime",
+        headers=headers_two,
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Monitor not found"

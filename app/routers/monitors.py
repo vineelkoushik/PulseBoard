@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.database import get_db
@@ -9,17 +10,24 @@ from app.deps import (
 )
 from app.models.membership import Membership
 from app.models.monitor import Monitor
+from app.models.monitor_result import MonitorResult
 from app.models.workspace import Workspace
 from app.schemas.monitor import (
     MonitorCreate,
     MonitorUpdate,
     MonitorResponse,
 )
+from app.schemas.monitor_result import MonitorHistoryResponse
+from app.schemas.monitor_analytics import MonitorUptimeResponse
+from app.schemas.monitor_analytics import MonitorResponseTimeResponse
+
 router = APIRouter(prefix="/monitors", tags=["Monitors"])
+
 PLAN_LIMITS = {
     "free": {"max_monitors": 3, "min_interval": 60},
     "pro": {"max_monitors": 20, "min_interval": 30},
 }
+
 def get_monitor(monitor_id: int, workspace_id: int, db: Session) -> Monitor:
     monitor = db.scalar(
         select(Monitor).where(
@@ -33,6 +41,7 @@ def get_monitor(monitor_id: int, workspace_id: int, db: Session) -> Monitor:
             detail="Monitor not found",
         )
     return monitor
+
 @router.post(
     "",
     response_model=MonitorResponse,
@@ -70,6 +79,7 @@ def create_monitor(
     db.commit()
     db.refresh(monitor)
     return monitor
+
 @router.get("", response_model=list[MonitorResponse])
 def list_monitors(
     membership: Membership = Depends(get_current_membership),
@@ -81,6 +91,107 @@ def list_monitors(
         .where(Monitor.workspace_id == workspace.id)
         .order_by(Monitor.id.desc())
     ).all()
+
+@router.get("/{monitor_id}/history", response_model=MonitorHistoryResponse)
+def get_monitor_history(
+    monitor_id: int,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    membership: Membership = Depends(get_current_membership),
+    workspace: Workspace = Depends(get_current_workspace),
+    db: Session = Depends(get_db),
+):
+    monitor = get_monitor(monitor_id, workspace.id, db)
+    total = db.scalar(
+        select(func.count(MonitorResult.id)).where(
+            MonitorResult.monitor_id == monitor.id
+        )
+    ) or 0
+    results = db.scalars(
+        select(MonitorResult)
+        .where(MonitorResult.monitor_id == monitor.id)
+        .order_by(MonitorResult.checked_at.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return MonitorHistoryResponse(
+        monitor_id=monitor.id,
+        total=total,
+        limit=limit,
+        offset=offset,
+        results=results,
+    )
+
+@router.get(
+    "/{monitor_id}/analytics/uptime",
+    response_model=MonitorUptimeResponse,
+)
+def get_monitor_uptime(
+    monitor_id: int,
+    membership: Membership = Depends(get_current_membership),
+    workspace: Workspace = Depends(get_current_workspace),
+    db: Session = Depends(get_db),
+):
+    monitor = get_monitor(monitor_id, workspace.id, db)
+    total_checks = db.scalar(
+        select(func.count(MonitorResult.id)).where(
+            MonitorResult.monitor_id == monitor.id
+        )
+    ) or 0
+    successful_checks = db.scalar(
+        select(func.count(MonitorResult.id)).where(
+            MonitorResult.monitor_id == monitor.id,
+            MonitorResult.is_success.is_(True),
+        )
+    ) or 0
+    failed_checks = total_checks - successful_checks
+    uptime_percentage = (
+        round((successful_checks / total_checks) * 100, 2)
+        if total_checks > 0
+        else None
+    )
+    return MonitorUptimeResponse(
+        monitor_id=monitor.id,
+        total_checks=total_checks,
+        successful_checks=successful_checks,
+        failed_checks=failed_checks,
+        uptime_percentage=uptime_percentage,
+    )
+
+@router.get(
+    "/{monitor_id}/analytics/response-time",
+    response_model=MonitorResponseTimeResponse,
+)
+def get_monitor_response_time(
+    monitor_id: int,
+    membership: Membership = Depends(get_current_membership),
+    workspace: Workspace = Depends(get_current_workspace),
+    db: Session = Depends(get_db),
+):
+    monitor = get_monitor(monitor_id, workspace.id, db)
+    stats = db.execute(
+        select(
+            func.count(MonitorResult.id),
+            func.count(MonitorResult.response_time_ms),
+            func.avg(MonitorResult.response_time_ms),
+            func.min(MonitorResult.response_time_ms),
+            func.max(MonitorResult.response_time_ms),
+        ).where(MonitorResult.monitor_id == monitor.id)
+    ).one()
+
+    total_checks, response_time_samples, average, minimum, maximum = stats
+
+    return MonitorResponseTimeResponse(
+        monitor_id=monitor.id,
+        total_checks=total_checks,
+        response_time_samples=response_time_samples,
+        average_response_time_ms=(
+            round(float(average), 2) if average is not None else None
+        ),
+        min_response_time_ms=minimum,
+        max_response_time_ms=maximum,
+    )
+    
 @router.get("/{monitor_id}", response_model=MonitorResponse)
 def get_monitor_by_id(
     monitor_id: int,
@@ -89,6 +200,7 @@ def get_monitor_by_id(
     db: Session = Depends(get_db),
 ):
     return get_monitor(monitor_id, workspace.id, db)
+
 @router.patch("/{monitor_id}", response_model=MonitorResponse)
 def update_monitor(
     monitor_id: int,
@@ -105,10 +217,8 @@ def update_monitor(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No fields provided for update",
         )
-
     limits = PLAN_LIMITS.get(workspace.plan, PLAN_LIMITS["free"])
     interval = updates.get("interval_seconds", monitor.interval_seconds)
-
     if interval < limits["min_interval"]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -121,6 +231,7 @@ def update_monitor(
     db.commit()
     db.refresh(monitor)
     return monitor
+
 @router.delete("/{monitor_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_monitor(
     monitor_id: int,
