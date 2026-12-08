@@ -1,0 +1,114 @@
+
+import httpx
+
+from app.services import checker
+
+
+def mock_http_client(monkeypatch, status_code=200, error=None):
+    class FakeClient:
+        def __init__(self, timeout, follow_redirects):
+            self.timeout = timeout
+            self.follow_redirects = follow_redirects
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def request(self, method, url):
+            if error is not None:
+                raise error
+
+            return type(
+                "FakeResponse",
+                (),
+                {"status_code": status_code},
+            )()
+
+    monkeypatch.setattr(checker.httpx, "Client", FakeClient)
+
+
+def test_expected_status_returns_success(monkeypatch):
+    mock_http_client(monkeypatch, status_code=200)
+
+    result = checker.perform_check(
+        url="https://example.com/",
+        method="GET",
+        timeout_seconds=5,
+        expected_status=200,
+    )
+
+    assert result[0] is True
+    assert result[1] == 200
+    assert result[2] >= 0
+    assert result[3] is None
+
+
+def test_unexpected_status_returns_failure(monkeypatch):
+    mock_http_client(monkeypatch, status_code=503)
+
+    result = checker.perform_check(
+        url="https://example.com/",
+        method="GET",
+        timeout_seconds=5,
+        expected_status=200,
+    )
+
+    assert result[0] is False
+    assert result[1] == 503
+    assert result[2] >= 0
+    assert result[3] == "Expected HTTP 200, received 503"
+
+
+def test_server_error_returns_failure(monkeypatch):
+    mock_http_client(monkeypatch, status_code=500)
+
+    result = checker.perform_check(
+        url="https://example.com/",
+        method="GET",
+        timeout_seconds=5,
+        expected_status=200,
+    )
+
+    assert result[0] is False
+    assert result[1] == 500
+    assert "received 500" in result[3]
+
+
+def test_timeout_returns_failure(monkeypatch):
+    mock_http_client(
+        monkeypatch,
+        error=httpx.ReadTimeout("Request timed out"),
+    )
+
+    result = checker.perform_check(
+        url="https://example.com/",
+        method="GET",
+        timeout_seconds=5,
+        expected_status=200,
+    )
+
+    assert result[0] is False
+    assert result[1] is None
+    assert result[2] >= 0
+    assert "timed out after 5 seconds" in result[3]
+
+
+def test_connection_error_returns_failure(monkeypatch):
+    mock_http_client(
+        monkeypatch,
+        error=httpx.ConnectError("Connection refused"),
+    )
+
+    result = checker.perform_check(
+        url="https://example.com/",
+        method="GET",
+        timeout_seconds=5,
+        expected_status=200,
+    )
+
+    assert result[0] is False
+    assert result[1] is None
+    assert result[2] >= 0
+    assert "Connection refused" in result[3]

@@ -99,12 +99,15 @@ def create_monitor(client, headers, name="Test Monitor", interval=60):
 
 def add_history_results(TestingSessionLocal, monitor_id, count=3):
     with TestingSessionLocal() as db:
+        monitor = db.get(Monitor, monitor_id)
+        workspace_id = monitor.workspace_id
         now = datetime.now(timezone.utc)
         results = []
 
         for number in range(count):
             results.append(
                 MonitorResult(
+                    workspace_id=workspace_id,
                     monitor_id=monitor_id,
                     checked_at=now - timedelta(minutes=count - number),
                     status_code=200 if number % 2 == 0 else None,
@@ -495,9 +498,12 @@ def test_monitor_uptime_all_checks_successful(test_context):
     monitor_id = create_response.json()["id"]
 
     with TestingSessionLocal() as db:
+        monitor = db.get(Monitor, monitor_id)
+        workspace_id = monitor.workspace_id
         now = datetime.now(timezone.utc)
         db.add_all([
             MonitorResult(
+                workspace_id=workspace_id,
                 monitor_id=monitor_id,
                 checked_at=now - timedelta(minutes=2),
                 status_code=200,
@@ -506,6 +512,7 @@ def test_monitor_uptime_all_checks_successful(test_context):
                 error_message=None,
             ),
             MonitorResult(
+                workspace_id=workspace_id,
                 monitor_id=monitor_id,
                 checked_at=now - timedelta(minutes=1),
                 status_code=200,

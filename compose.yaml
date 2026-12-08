@@ -25,6 +25,18 @@ services:
       db:
         condition: service_healthy
 
+  celery_worker:
+    build: .
+    container_name: pulseboard_celery_worker
+    command: celery -A app.celery_app worker --loglevel=info --concurrency=4
+    env_file:
+      - .env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   db:
     image: postgres:16
     container_name: pulseboard_db

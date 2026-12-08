@@ -2,6 +2,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+
 from app.database import get_db
 from app.deps import (
     get_current_membership,
@@ -20,6 +21,7 @@ from app.schemas.monitor import (
 from app.schemas.monitor_result import MonitorHistoryResponse
 from app.schemas.monitor_analytics import MonitorUptimeResponse
 from app.schemas.monitor_analytics import MonitorResponseTimeResponse
+from app.celery_tasks import run_check
 
 router = APIRouter(prefix="/monitors", tags=["Monitors"])
 
@@ -27,6 +29,7 @@ PLAN_LIMITS = {
     "free": {"max_monitors": 3, "min_interval": 60},
     "pro": {"max_monitors": 20, "min_interval": 30},
 }
+
 
 def get_monitor(monitor_id: int, workspace_id: int, db: Session) -> Monitor:
     monitor = db.scalar(
@@ -41,6 +44,7 @@ def get_monitor(monitor_id: int, workspace_id: int, db: Session) -> Monitor:
             detail="Monitor not found",
         )
     return monitor
+
 
 @router.post(
     "",
@@ -80,6 +84,27 @@ def create_monitor(
     db.refresh(monitor)
     return monitor
 
+
+@router.post(
+    "/{monitor_id}/check-now",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def check_monitor_now(
+    monitor_id: int,
+    membership: Membership = Depends(require_admin),
+    workspace: Workspace = Depends(get_current_workspace),
+    db: Session = Depends(get_db),
+):
+    monitor = get_monitor(monitor_id, workspace.id, db)
+    task = run_check.delay(monitor.id)
+
+    return {
+        "message": "Monitor check queued successfully",
+        "monitor_id": monitor.id,
+        "task_id": task.id,
+    }
+
+
 @router.get("", response_model=list[MonitorResponse])
 def list_monitors(
     membership: Membership = Depends(get_current_membership),
@@ -91,6 +116,7 @@ def list_monitors(
         .where(Monitor.workspace_id == workspace.id)
         .order_by(Monitor.id.desc())
     ).all()
+
 
 @router.get("/{monitor_id}/history", response_model=MonitorHistoryResponse)
 def get_monitor_history(
@@ -121,6 +147,7 @@ def get_monitor_history(
         offset=offset,
         results=results,
     )
+
 
 @router.get(
     "/{monitor_id}/analytics/uptime",
@@ -158,6 +185,7 @@ def get_monitor_uptime(
         uptime_percentage=uptime_percentage,
     )
 
+
 @router.get(
     "/{monitor_id}/analytics/response-time",
     response_model=MonitorResponseTimeResponse,
@@ -191,7 +219,8 @@ def get_monitor_response_time(
         min_response_time_ms=minimum,
         max_response_time_ms=maximum,
     )
-    
+
+
 @router.get("/{monitor_id}", response_model=MonitorResponse)
 def get_monitor_by_id(
     monitor_id: int,
@@ -200,6 +229,7 @@ def get_monitor_by_id(
     db: Session = Depends(get_db),
 ):
     return get_monitor(monitor_id, workspace.id, db)
+
 
 @router.patch("/{monitor_id}", response_model=MonitorResponse)
 def update_monitor(
@@ -231,6 +261,7 @@ def update_monitor(
     db.commit()
     db.refresh(monitor)
     return monitor
+
 
 @router.delete("/{monitor_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_monitor(
