@@ -1,3 +1,4 @@
+
 from datetime import datetime, timezone
 import logging
 from app.celery_app import celery_app
@@ -6,19 +7,24 @@ from app.models.monitor import Monitor
 from app.models.monitor_result import MonitorResult
 from app.services.checker import perform_check
 from app.services.monitor_state import update_monitor_state
+
 logger = logging.getLogger(__name__)
+
+
 @celery_app.task
 def run_check(monitor_id: int):
     with SessionLocal() as db:
         monitor = db.get(Monitor, monitor_id)
         if monitor is None or not monitor.is_active:
             return
+
         is_success, status_code, response_time_ms, error_message = perform_check(
             url=monitor.url,
             method=monitor.method,
             timeout_seconds=monitor.timeout_seconds,
             expected_status=monitor.expected_status,
         )
+
         checked_at = datetime.now(timezone.utc)
         result = MonitorResult(
             monitor_id=monitor.id,
@@ -30,8 +36,10 @@ def run_check(monitor_id: int):
             error_message=error_message,
         )
         db.add(result)
-        update_monitor_state(monitor, is_success)
+
+        update_monitor_state(db, monitor, is_success, error_message)
         db.commit()
+
         logger.info(
             "Celery check completed: monitor_id=%s state=%s status_code=%s response_time_ms=%s",
             monitor.id,

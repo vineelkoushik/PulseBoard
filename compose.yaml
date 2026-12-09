@@ -15,16 +15,6 @@ services:
       redis:
         condition: service_healthy
 
-  worker:
-    build: .
-    container_name: pulseboard_worker
-    command: python -m app.worker
-    env_file:
-      - .env
-    depends_on:
-      db:
-        condition: service_healthy
-
   celery_worker:
     build: .
     container_name: pulseboard_celery_worker
@@ -34,6 +24,16 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  celery_beat:
+    build: .
+    container_name: pulseboard_celery_beat
+    command: celery -A app.celery_app beat --loglevel=info
+    env_file:
+      - .env
+    depends_on:
       redis:
         condition: service_healthy
 
