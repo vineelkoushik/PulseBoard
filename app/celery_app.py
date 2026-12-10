@@ -1,8 +1,6 @@
-
 from celery import Celery
-from celery.schedules import schedule
+from celery.schedules import schedule, crontab
 from app.config import settings
-
 celery_app = Celery(
     "pulseboard",
     broker=settings.REDIS_URL,
@@ -12,7 +10,6 @@ celery_app = Celery(
         "app.alert_tasks",
     ],
 )
-
 celery_app.conf.update(
     task_time_limit=60,
     timezone="UTC",
@@ -22,6 +19,10 @@ celery_app.conf.update(
         "dispatch-due-monitors-every-10-seconds": {
             "task": "app.dispatcher.dispatch_due_monitors",
             "schedule": schedule(10.0),
+        },
+        "cleanup-old-monitor-results-daily": {
+            "task": "app.celery_tasks.cleanup_old_monitor_results",
+            "schedule": crontab(hour=0, minute=0),
         },
     },
 )
