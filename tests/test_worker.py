@@ -31,7 +31,11 @@ def db_session(monkeypatch):
         "SessionLocal",
         TestingSessionLocal,
     )
-
+    monkeypatch.setattr(
+        celery_tasks.send_alert,
+        "delay",
+        lambda *args, **kwargs: None,
+    )
     try:
         with TestingSessionLocal() as db:
             yield db

@@ -9,6 +9,7 @@ celery_app = Celery(
     include=[
         "app.celery_tasks",
         "app.dispatcher",
+        "app.alert_tasks",
     ],
 )
 

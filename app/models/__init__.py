@@ -6,3 +6,5 @@ from app.models.membership import Membership
 from app.models.monitor import Monitor
 from app.models.monitor_result import MonitorResult
 from app.models.incident import Incident
+from app.models.alert_channel import AlertChannel
+from app.models.alert_log import AlertLog

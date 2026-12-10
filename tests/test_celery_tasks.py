@@ -1,3 +1,4 @@
+
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -30,6 +31,11 @@ def db_session(monkeypatch):
         celery_tasks,
         "SessionLocal",
         TestingSessionLocal,
+    )
+    monkeypatch.setattr(
+        celery_tasks.send_alert,
+        "delay",
+        lambda *args, **kwargs: None,
     )
 
     try:
@@ -196,3 +202,100 @@ def test_celery_task_creates_and_resolves_incident(db_session, monkeypatch):
             task_always_eager=original_always_eager,
             task_eager_propagates=original_eager_propagates,
         )
+
+
+def test_run_check_queues_opened_alert_after_commit(db_session, monkeypatch):
+    workspace, monitor = create_monitor(db_session)
+    monitor.consecutive_failures = 2
+    db_session.commit()
+
+    def fake_perform_check(
+        url,
+        method,
+        timeout_seconds,
+        expected_status,
+    ):
+        return False, 503, 100, "Server returned 503"
+
+    monkeypatch.setattr(
+        celery_tasks,
+        "perform_check",
+        fake_perform_check,
+    )
+
+    queued_alerts = []
+
+    def fake_delay(incident_id, event):
+        db_session.expire_all()
+        incident = db_session.get(Incident, incident_id)
+        assert incident is not None
+        assert incident.resolved_at is None
+        queued_alerts.append((incident_id, event))
+
+    monkeypatch.setattr(
+        celery_tasks.send_alert,
+        "delay",
+        fake_delay,
+    )
+
+    celery_tasks.run_check.run(monitor.id)
+
+    assert len(queued_alerts) == 1
+    incident_id, event = queued_alerts[0]
+    assert event == "opened"
+
+    incident = db_session.get(Incident, incident_id)
+    assert incident.workspace_id == workspace.id
+    assert incident.resolved_at is None
+
+
+def test_run_check_queues_resolved_alert_after_commit(db_session, monkeypatch):
+    workspace, monitor = create_monitor(db_session)
+    monitor.state = "down"
+    monitor.consecutive_failures = 3
+
+    incident = Incident(
+        workspace_id=workspace.id,
+        monitor_id=monitor.id,
+        last_error="Server returned 503",
+    )
+    db_session.add(incident)
+    db_session.commit()
+    db_session.refresh(incident)
+
+    def fake_perform_check(
+        url,
+        method,
+        timeout_seconds,
+        expected_status,
+    ):
+        return True, 200, 90, None
+
+    monkeypatch.setattr(
+        celery_tasks,
+        "perform_check",
+        fake_perform_check,
+    )
+
+    queued_alerts = []
+
+    def fake_delay(incident_id, event):
+        db_session.expire_all()
+        saved_incident = db_session.get(Incident, incident_id)
+        assert saved_incident is not None
+        assert saved_incident.resolved_at is not None
+        queued_alerts.append((incident_id, event))
+
+    monkeypatch.setattr(
+        celery_tasks.send_alert,
+        "delay",
+        fake_delay,
+    )
+
+    celery_tasks.run_check.run(monitor.id)
+
+    assert queued_alerts == [(incident.id, "resolved")]
+
+    db_session.refresh(monitor)
+    assert monitor.state == "up"
+    assert monitor.consecutive_failures == 0

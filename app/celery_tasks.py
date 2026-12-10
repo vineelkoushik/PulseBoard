@@ -1,20 +1,25 @@
 
 from datetime import datetime, timezone
 import logging
+
 from app.celery_app import celery_app
 from app.database import SessionLocal
 from app.models.monitor import Monitor
 from app.models.monitor_result import MonitorResult
 from app.services.checker import perform_check
 from app.services.monitor_state import update_monitor_state
+from app.alert_tasks import send_alert
 
 logger = logging.getLogger(__name__)
 
 
 @celery_app.task
 def run_check(monitor_id: int):
+    alert_event = None
+
     with SessionLocal() as db:
         monitor = db.get(Monitor, monitor_id)
+
         if monitor is None or not monitor.is_active:
             return
 
@@ -26,6 +31,7 @@ def run_check(monitor_id: int):
         )
 
         checked_at = datetime.now(timezone.utc)
+
         result = MonitorResult(
             monitor_id=monitor.id,
             workspace_id=monitor.workspace_id,
@@ -37,7 +43,13 @@ def run_check(monitor_id: int):
         )
         db.add(result)
 
-        update_monitor_state(db, monitor, is_success, error_message)
+        alert_event = update_monitor_state(
+            db,
+            monitor,
+            is_success,
+            error_message,
+        )
+
         db.commit()
 
         logger.info(
@@ -46,4 +58,14 @@ def run_check(monitor_id: int):
             monitor.state,
             status_code,
             response_time_ms,
+        )
+
+    if alert_event is not None:
+        incident_id, event = alert_event
+        send_alert.delay(incident_id, event)
+
+        logger.info(
+            "Alert queued: incident_id=%s event=%s",
+            incident_id,
+            event,
         )
