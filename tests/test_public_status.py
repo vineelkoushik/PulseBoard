@@ -1,5 +1,5 @@
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +13,7 @@ from app.database import get_db
 from app.models.base import Base
 from app.models.workspace import Workspace
 from app.models.monitor import Monitor
+from app.models.incident import Incident
 from app.routers import public_status
 from app.services import status_cache
 
@@ -218,6 +219,7 @@ def test_public_status_uses_cached_response(
         "overall_status": "operational",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "monitors": [],
+        "incidents": [],
     }
 
     monkeypatch.setattr(
@@ -309,3 +311,154 @@ def test_cache_write_failure_does_not_break_status_response(
         "test-workspace",
         {"overall_status": "operational"},
     )
+
+
+def test_public_status_shows_only_public_monitor_incidents(
+    public_status_context,
+    monkeypatch,
+):
+    client, TestingSessionLocal = public_status_context
+    workspace_id, headers = create_test_workspace(
+        client,
+        "publicincidents@example.com",
+    )
+
+    public_id = create_test_monitor(client, headers, "Public Monitor")
+    private_id = create_test_monitor(client, headers, "Private Monitor")
+
+    now = datetime.now(timezone.utc)
+
+    with TestingSessionLocal() as db:
+        public_monitor = db.get(Monitor, public_id)
+        private_monitor = db.get(Monitor, private_id)
+
+        public_monitor.is_public = True
+        private_monitor.is_public = False
+
+        db.add_all([
+            Incident(
+                workspace_id=workspace_id,
+                monitor_id=public_id,
+                started_at=now - timedelta(hours=2),
+                resolved_at=now - timedelta(hours=1),
+                last_error="Public incident internal error",
+            ),
+            Incident(
+                workspace_id=workspace_id,
+                monitor_id=private_id,
+                started_at=now - timedelta(minutes=30),
+                last_error="Private incident internal error",
+            ),
+        ])
+
+        db.commit()
+        slug = db.get(Workspace, workspace_id).slug
+
+    disable_cache(monkeypatch)
+
+    response = client.get(f"/status/{slug}/json")
+
+    assert response.status_code == 200
+
+    incidents = response.json()["incidents"]
+
+    assert len(incidents) == 1
+    assert incidents[0]["monitor_name"] == "Public Monitor"
+    assert incidents[0]["resolved_at"] is not None
+    assert "last_error" not in incidents[0]
+    assert "workspace_id" not in incidents[0]
+
+
+def test_public_status_shows_ongoing_incidents(
+    public_status_context,
+    monkeypatch,
+):
+    client, TestingSessionLocal = public_status_context
+    workspace_id, headers = create_test_workspace(
+        client,
+        "ongoingincidents@example.com",
+    )
+
+    monitor_id = create_test_monitor(
+        client,
+        headers,
+        "Ongoing Monitor",
+    )
+
+    with TestingSessionLocal() as db:
+        monitor = db.get(Monitor, monitor_id)
+        monitor.is_public = True
+
+        db.add(
+            Incident(
+                workspace_id=workspace_id,
+                monitor_id=monitor_id,
+                started_at=datetime.now(timezone.utc),
+                resolved_at=None,
+                last_error="Internal server error",
+            )
+        )
+
+        db.commit()
+        slug = db.get(Workspace, workspace_id).slug
+
+    disable_cache(monkeypatch)
+
+    json_response = client.get(f"/status/{slug}/json")
+
+    assert json_response.status_code == 200
+    assert json_response.json()["incidents"][0]["resolved_at"] is None
+
+    html_response = client.get(f"/status/{slug}")
+
+    assert html_response.status_code == 200
+    assert "Recent Incidents" in html_response.text
+    assert "Ongoing" in html_response.text
+    assert "Internal server error" not in html_response.text
+
+
+def test_public_status_returns_latest_ten_incidents(
+    public_status_context,
+    monkeypatch,
+):
+    client, TestingSessionLocal = public_status_context
+    workspace_id, headers = create_test_workspace(
+        client,
+        "latestincidents@example.com",
+    )
+
+    monitor_id = create_test_monitor(
+        client,
+        headers,
+        "Incident Monitor",
+    )
+
+    now = datetime.now(timezone.utc)
+
+    with TestingSessionLocal() as db:
+        monitor = db.get(Monitor, monitor_id)
+        monitor.is_public = True
+
+        for index in range(12):
+            db.add(
+                Incident(
+                    workspace_id=workspace_id,
+                    monitor_id=monitor_id,
+                    started_at=now - timedelta(hours=index),
+                    resolved_at=now - timedelta(hours=index) + timedelta(minutes=5),
+                )
+            )
+
+        db.commit()
+        slug = db.get(Workspace, workspace_id).slug
+
+    disable_cache(monkeypatch)
+
+    response = client.get(f"/status/{slug}/json")
+
+    assert response.status_code == 200
+
+    incidents = response.json()["incidents"]
+
+    assert len(incidents) == 10
+    assert incidents[0]["started_at"] > incidents[-1]["started_at"]
