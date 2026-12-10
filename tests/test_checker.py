@@ -5,6 +5,12 @@ from app.services import checker
 
 
 def mock_http_client(monkeypatch, status_code=200, error=None):
+    monkeypatch.setattr(
+        checker,
+        "validate_monitor_url",
+        lambda url: None,
+    )
+
     class FakeClient:
         def __init__(self, timeout, follow_redirects):
             self.timeout = timeout
@@ -112,3 +118,51 @@ def test_connection_error_returns_failure(monkeypatch):
     assert result[1] is None
     assert result[2] >= 0
     assert "Connection refused" in result[3]
+
+
+def test_unsafe_url_returns_failure_without_http_request(monkeypatch):
+    def reject_url(url):
+        raise checker.UnsafeURLError(
+            "Local network hostnames are not allowed"
+        )
+
+    monkeypatch.setattr(
+        checker,
+        "validate_monitor_url",
+        reject_url,
+    )
+
+    def unexpected_client(*args, **kwargs):
+        raise AssertionError(
+            "HTTP client must not be created for unsafe URLs"
+        )
+
+    monkeypatch.setattr(
+        checker.httpx,
+        "Client",
+        unexpected_client,
+    )
+
+    result = checker.perform_check(
+        url="http://localhost:8000",
+        method="GET",
+        timeout_seconds=5,
+        expected_status=200,
+    )
+
+    assert result[0] is False
+    assert result[1] is None
+    assert "Local network hostnames" in result[3]
+
+
+def test_checker_disables_redirects(monkeypatch):
+    mock_http_client(monkeypatch, status_code=200)
+
+    result = checker.perform_check(
+        url="https://example.com/",
+        method="GET",
+        timeout_seconds=5,
+        expected_status=200,
+    )
+
+    assert result[0] is True

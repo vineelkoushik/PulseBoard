@@ -1,8 +1,6 @@
-
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-
 from app.database import get_db
 from app.deps import (
     get_current_membership,
@@ -22,15 +20,23 @@ from app.schemas.monitor_result import MonitorHistoryResponse
 from app.schemas.monitor_analytics import MonitorUptimeResponse
 from app.schemas.monitor_analytics import MonitorResponseTimeResponse
 from app.celery_tasks import run_check
-
+from app.services.url_security import (
+    UnsafeURLError,
+    validate_monitor_url,
+)
 router = APIRouter(prefix="/monitors", tags=["Monitors"])
-
 PLAN_LIMITS = {
     "free": {"max_monitors": 3, "min_interval": 60},
     "pro": {"max_monitors": 20, "min_interval": 30},
 }
-
-
+def validate_url_or_raise(url: str) -> None:
+    try:
+        validate_monitor_url(url)
+    except UnsafeURLError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
 def get_monitor(monitor_id: int, workspace_id: int, db: Session) -> Monitor:
     monitor = db.scalar(
         select(Monitor).where(
@@ -44,8 +50,6 @@ def get_monitor(monitor_id: int, workspace_id: int, db: Session) -> Monitor:
             detail="Monitor not found",
         )
     return monitor
-
-
 @router.post(
     "",
     response_model=MonitorResponse,
@@ -57,6 +61,9 @@ def create_monitor(
     workspace: Workspace = Depends(get_current_workspace),
     db: Session = Depends(get_db),
 ):
+    monitor_url = str(data.url)
+    validate_url_or_raise(monitor_url)
+
     limits = PLAN_LIMITS.get(workspace.plan, PLAN_LIMITS["free"])
     monitor_count = db.scalar(
         select(func.count())
@@ -74,7 +81,8 @@ def create_monitor(
             detail=f"Minimum interval for {workspace.plan} plan is {limits['min_interval']} seconds",
         )
     monitor_data = data.model_dump()
-    monitor_data["url"] = str(data.url)
+    monitor_data["url"] = monitor_url
+
     monitor = Monitor(
         workspace_id=workspace.id,
         **monitor_data,
@@ -83,8 +91,6 @@ def create_monitor(
     db.commit()
     db.refresh(monitor)
     return monitor
-
-
 @router.post(
     "/{monitor_id}/check-now",
     status_code=status.HTTP_202_ACCEPTED,
@@ -103,8 +109,6 @@ def check_monitor_now(
         "monitor_id": monitor.id,
         "task_id": task.id,
     }
-
-
 @router.get("", response_model=list[MonitorResponse])
 def list_monitors(
     membership: Membership = Depends(get_current_membership),
@@ -219,8 +223,6 @@ def get_monitor_response_time(
         min_response_time_ms=minimum,
         max_response_time_ms=maximum,
     )
-
-
 @router.get("/{monitor_id}", response_model=MonitorResponse)
 def get_monitor_by_id(
     monitor_id: int,
@@ -229,8 +231,6 @@ def get_monitor_by_id(
     db: Session = Depends(get_db),
 ):
     return get_monitor(monitor_id, workspace.id, db)
-
-
 @router.patch("/{monitor_id}", response_model=MonitorResponse)
 def update_monitor(
     monitor_id: int,
@@ -241,12 +241,14 @@ def update_monitor(
 ):
     monitor = get_monitor(monitor_id, workspace.id, db)
     updates = data.model_dump(exclude_unset=True)
-
     if not updates:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No fields provided for update",
         )
+    if "url" in updates and updates["url"] is not None:
+        updates["url"] = str(updates["url"])
+        validate_url_or_raise(updates["url"])
     limits = PLAN_LIMITS.get(workspace.plan, PLAN_LIMITS["free"])
     interval = updates.get("interval_seconds", monitor.interval_seconds)
     if interval < limits["min_interval"]:
@@ -254,10 +256,10 @@ def update_monitor(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Minimum interval for {workspace.plan} plan is {limits['min_interval']} seconds",
         )
-    if "url" in updates and updates["url"] is not None:
-        updates["url"] = str(updates["url"])
+
     for field, value in updates.items():
         setattr(monitor, field, value)
+
     db.commit()
     db.refresh(monitor)
     return monitor

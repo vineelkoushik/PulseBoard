@@ -13,10 +13,12 @@ from app.models.base import Base
 from app.models.monitor import Monitor
 from app.models.monitor_result import MonitorResult
 from app.models.workspace import Workspace
+from app.routers import monitors as monitors_router
+from app.services.url_security import validate_monitor_url
 
 
 @pytest.fixture
-def test_context():
+def test_context(monkeypatch):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -37,6 +39,12 @@ def test_context():
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
+
+    monkeypatch.setattr(
+        monitors_router,
+        "validate_monitor_url",
+        lambda url: None,
+    )
 
     with TestClient(app) as client:
         yield client, TestingSessionLocal
@@ -160,6 +168,82 @@ def test_monitor_crud(test_context):
         headers=headers,
     )
     assert missing_response.status_code == 404
+
+
+def test_create_monitor_rejects_localhost(test_context, monkeypatch):
+    client, _ = test_context
+    user = signup(client, "ssrf_localhost@example.com", "SSRF Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    monkeypatch.setattr(
+        monitors_router,
+        "validate_monitor_url",
+        validate_monitor_url,
+    )
+
+    data = monitor_data()
+    data["url"] = "http://localhost:8000"
+
+    response = client.post(
+        "/monitors",
+        json=data,
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+    assert "Local network hostnames" in response.json()["detail"]
+
+
+def test_create_monitor_rejects_loopback_ip(test_context, monkeypatch):
+    client, _ = test_context
+    user = signup(client, "ssrf_loopback@example.com", "Loopback Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    monkeypatch.setattr(
+        monitors_router,
+        "validate_monitor_url",
+        validate_monitor_url,
+    )
+
+    data = monitor_data()
+    data["url"] = "http://127.0.0.1:8000"
+
+    response = client.post(
+        "/monitors",
+        json=data,
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+    assert "non-public IP" in response.json()["detail"]
+
+
+def test_update_monitor_rejects_unsafe_url(test_context, monkeypatch):
+    client, _ = test_context
+    user = signup(client, "ssrf_update@example.com", "Update SSRF Workspace")
+    token = login(client, user["email"])
+    headers = auth_headers(token, user["workspace_id"])
+
+    create_response = create_monitor(client, headers)
+    assert create_response.status_code == 201
+    monitor_id = create_response.json()["id"]
+
+    monkeypatch.setattr(
+        monitors_router,
+        "validate_monitor_url",
+        validate_monitor_url,
+    )
+
+    response = client.patch(
+        f"/monitors/{monitor_id}",
+        json={"url": "http://127.0.0.1:8000"},
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+    assert "non-public IP" in response.json()["detail"]
 
 
 def test_free_plan_monitor_limit(test_context):
