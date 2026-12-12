@@ -20,15 +20,20 @@ from app.schemas.monitor_result import MonitorHistoryResponse
 from app.schemas.monitor_analytics import MonitorUptimeResponse
 from app.schemas.monitor_analytics import MonitorResponseTimeResponse
 from app.celery_tasks import run_check
+from app.services.status_cache import invalidate_status_cache
 from app.services.url_security import (
     UnsafeURLError,
     validate_monitor_url,
 )
+
 router = APIRouter(prefix="/monitors", tags=["Monitors"])
+
 PLAN_LIMITS = {
     "free": {"max_monitors": 3, "min_interval": 60},
     "pro": {"max_monitors": 20, "min_interval": 30},
 }
+
+
 def validate_url_or_raise(url: str) -> None:
     try:
         validate_monitor_url(url)
@@ -37,6 +42,8 @@ def validate_url_or_raise(url: str) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
+
+
 def get_monitor(monitor_id: int, workspace_id: int, db: Session) -> Monitor:
     monitor = db.scalar(
         select(Monitor).where(
@@ -50,6 +57,8 @@ def get_monitor(monitor_id: int, workspace_id: int, db: Session) -> Monitor:
             detail="Monitor not found",
         )
     return monitor
+
+
 @router.post(
     "",
     response_model=MonitorResponse,
@@ -80,6 +89,7 @@ def create_monitor(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Minimum interval for {workspace.plan} plan is {limits['min_interval']} seconds",
         )
+
     monitor_data = data.model_dump()
     monitor_data["url"] = monitor_url
 
@@ -90,7 +100,13 @@ def create_monitor(
     db.add(monitor)
     db.commit()
     db.refresh(monitor)
+
+    if monitor.is_public:
+        invalidate_status_cache(workspace.slug)
+
     return monitor
+
+
 @router.post(
     "/{monitor_id}/check-now",
     status_code=status.HTTP_202_ACCEPTED,
@@ -109,6 +125,8 @@ def check_monitor_now(
         "monitor_id": monitor.id,
         "task_id": task.id,
     }
+
+
 @router.get("", response_model=list[MonitorResponse])
 def list_monitors(
     membership: Membership = Depends(get_current_membership),
@@ -223,6 +241,8 @@ def get_monitor_response_time(
         min_response_time_ms=minimum,
         max_response_time_ms=maximum,
     )
+
+
 @router.get("/{monitor_id}", response_model=MonitorResponse)
 def get_monitor_by_id(
     monitor_id: int,
@@ -231,6 +251,8 @@ def get_monitor_by_id(
     db: Session = Depends(get_db),
 ):
     return get_monitor(monitor_id, workspace.id, db)
+
+
 @router.patch("/{monitor_id}", response_model=MonitorResponse)
 def update_monitor(
     monitor_id: int,
@@ -240,6 +262,8 @@ def update_monitor(
     db: Session = Depends(get_db),
 ):
     monitor = get_monitor(monitor_id, workspace.id, db)
+    was_public = monitor.is_public
+
     updates = data.model_dump(exclude_unset=True)
     if not updates:
         raise HTTPException(
@@ -249,6 +273,7 @@ def update_monitor(
     if "url" in updates and updates["url"] is not None:
         updates["url"] = str(updates["url"])
         validate_url_or_raise(updates["url"])
+
     limits = PLAN_LIMITS.get(workspace.plan, PLAN_LIMITS["free"])
     interval = updates.get("interval_seconds", monitor.interval_seconds)
     if interval < limits["min_interval"]:
@@ -262,6 +287,10 @@ def update_monitor(
 
     db.commit()
     db.refresh(monitor)
+
+    if was_public or monitor.is_public:
+        invalidate_status_cache(workspace.slug)
+
     return monitor
 
 
@@ -273,5 +302,10 @@ def delete_monitor(
     db: Session = Depends(get_db),
 ):
     monitor = get_monitor(monitor_id, workspace.id, db)
+    was_public = monitor.is_public
+
     db.delete(monitor)
     db.commit()
+
+    if was_public:
+        invalidate_status_cache(workspace.slug)

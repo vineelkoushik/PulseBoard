@@ -1,4 +1,3 @@
-
 from datetime import datetime, timedelta, timezone
 import logging
 from sqlalchemy import delete, select
@@ -6,11 +5,14 @@ from app.celery_app import celery_app
 from app.database import SessionLocal
 from app.models.monitor import Monitor
 from app.models.monitor_result import MonitorResult
+from app.models.workspace import Workspace
 from app.services.checker import perform_check
 from app.services.monitor_state import update_monitor_state
+from app.services.status_cache import invalidate_status_cache
 from app.alert_tasks import send_alert
 
 logger = logging.getLogger(__name__)
+
 
 @celery_app.task
 def run_check(monitor_id: int):
@@ -33,6 +35,7 @@ def run_check(monitor_id: int):
     )
 
     alert_event = None
+    public_workspace_slug = None
 
     with SessionLocal() as db:
         monitor = db.scalar(
@@ -44,6 +47,11 @@ def run_check(monitor_id: int):
 
         if monitor is None or not monitor.is_active:
             return
+
+        if monitor.is_public:
+            workspace = db.get(Workspace, monitor.workspace_id)
+            if workspace is not None:
+                public_workspace_slug = workspace.slug
 
         checked_at = datetime.now(timezone.utc)
         result = MonitorResult(
@@ -74,6 +82,9 @@ def run_check(monitor_id: int):
             response_time_ms,
         )
 
+    if public_workspace_slug is not None:
+        invalidate_status_cache(public_workspace_slug)
+
     if alert_event is not None:
         incident_id, event = alert_event
         send_alert.delay(incident_id, event)
@@ -82,6 +93,7 @@ def run_check(monitor_id: int):
             incident_id,
             event,
         )
+
 
 @celery_app.task
 def cleanup_old_monitor_results():
