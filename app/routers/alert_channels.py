@@ -8,6 +8,7 @@ from app.models.alert_channel import AlertChannel
 from app.models.membership import Membership
 from app.models.workspace import Workspace
 from app.schemas.alert_channel import AlertChannelCreate, AlertChannelResponse, AlertChannelList
+from app.services.url_security import UnsafeURLError, validate_webhook_url
 
 router = APIRouter(prefix="/alert-channels", tags=["Alert Channels"])
 
@@ -42,11 +43,13 @@ def create_alert_channel(
     workspace: Workspace = Depends(get_current_workspace),
     db: Session = Depends(get_db),
 ):
-    if data.target_url.scheme != "https":
+    try:
+        validate_webhook_url(str(data.target_url))
+    except UnsafeURLError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Webhook URL must use HTTPS",
-        )
+            detail=str(exc),
+        ) from exc
 
     channel = AlertChannel(
         workspace_id=workspace.id,

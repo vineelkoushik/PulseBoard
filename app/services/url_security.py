@@ -1,3 +1,4 @@
+
 import ipaddress
 import socket
 from urllib.parse import urlsplit
@@ -5,6 +6,34 @@ from urllib.parse import urlsplit
 
 class UnsafeURLError(ValueError):
     pass
+
+
+ALLOWED_WEBHOOK_HOSTS = {"discord.com", "discordapp.com"}
+
+
+def validate_webhook_url(url: str) -> None:
+    try:
+        parsed = urlsplit(str(url))
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise UnsafeURLError("Invalid webhook URL") from exc
+
+    if scheme != "https":
+        raise UnsafeURLError("Webhook URL must use HTTPS")
+
+    if not hostname or hostname.rstrip(".").lower() not in ALLOWED_WEBHOOK_HOSTS:
+        raise UnsafeURLError("Webhook URL must use an approved Discord hostname")
+
+    if port not in (None, 443):
+        raise UnsafeURLError("Webhook URL must use port 443")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise UnsafeURLError("Webhook URLs cannot contain credentials")
+
+    if not parsed.path.startswith("/api/webhooks/"):
+        raise UnsafeURLError("URL must be a Discord webhook endpoint")
 
 
 def validate_monitor_url(url: str) -> None:
