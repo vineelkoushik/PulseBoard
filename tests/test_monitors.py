@@ -330,6 +330,7 @@ def test_workspace_member_permissions_and_selection(test_context):
     client, _ = test_context
     admin = signup(client, "workspaceadmin@example.com", "Main Workspace")
     member = signup(client, "workspacemember@example.com", "Member Workspace")
+    outsider = signup(client, "workspaceoutsider@example.com", "Outsider Workspace")
 
     admin_token = login(client, admin["email"])
     member_token = login(client, member["email"])
@@ -389,6 +390,12 @@ def test_workspace_member_permissions_and_selection(test_context):
         headers=auth_headers(member_token, 999),
     )
     assert invalid_workspace_response.status_code == 403
+
+    another_workspace_response = client.get(
+        "/auth/me",
+        headers=auth_headers(member_token, outsider["workspace_id"]),
+    )
+    assert another_workspace_response.status_code == 403
 
 
 def test_tenant_isolation(test_context):

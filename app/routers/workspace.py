@@ -1,3 +1,4 @@
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -7,9 +8,16 @@ from app.deps import require_admin, get_current_workspace
 from app.models.membership import Membership
 from app.models.user import User
 from app.models.workspace import Workspace
-from app.schemas.workspace import MemberCreate, MemberResponse
+from app.schemas.workspace import (
+    MemberCreate,
+    MemberResponse,
+    WorkspacePlanUpdate,
+    WorkspacePlanResponse,
+)
 
 router = APIRouter(prefix="/workspace", tags=["Workspace"])
+
+
 @router.post(
     "/members",
     response_model=MemberResponse,
@@ -61,4 +69,23 @@ def add_workspace_member(
         email=user.email,
         workspace_id=workspace.id,
         role=new_membership.role,
+    )
+
+
+@router.post(
+    "/plan",
+    response_model=WorkspacePlanResponse,
+)
+def update_workspace_plan(
+    data: WorkspacePlanUpdate,
+    membership: Membership = Depends(require_admin),
+    workspace: Workspace = Depends(get_current_workspace),
+    db: Session = Depends(get_db),
+):
+    workspace.plan = data.plan
+    db.commit()
+    db.refresh(workspace)
+    return WorkspacePlanResponse(
+        workspace_id=workspace.id,
+        plan=workspace.plan,
     )
