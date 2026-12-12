@@ -1,6 +1,7 @@
+
 from datetime import datetime, timedelta, timezone
 import logging
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from app.celery_app import celery_app
 from app.database import SessionLocal
 from app.models.monitor import Monitor
@@ -8,20 +9,42 @@ from app.models.monitor_result import MonitorResult
 from app.services.checker import perform_check
 from app.services.monitor_state import update_monitor_state
 from app.alert_tasks import send_alert
+
 logger = logging.getLogger(__name__)
+
 @celery_app.task
 def run_check(monitor_id: int):
-    alert_event = None
     with SessionLocal() as db:
         monitor = db.get(Monitor, monitor_id)
         if monitor is None or not monitor.is_active:
             return
-        is_success, status_code, response_time_ms, error_message = perform_check(
-            url=monitor.url,
-            method=monitor.method,
-            timeout_seconds=monitor.timeout_seconds,
-            expected_status=monitor.expected_status,
+        monitor_config = {
+            "url": monitor.url,
+            "method": monitor.method,
+            "timeout_seconds": monitor.timeout_seconds,
+            "expected_status": monitor.expected_status,
+        }
+
+    is_success, status_code, response_time_ms, error_message = perform_check(
+        url=monitor_config["url"],
+        method=monitor_config["method"],
+        timeout_seconds=monitor_config["timeout_seconds"],
+        expected_status=monitor_config["expected_status"],
+    )
+
+    alert_event = None
+
+    with SessionLocal() as db:
+        monitor = db.scalar(
+            select(Monitor)
+            .where(Monitor.id == monitor_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+
+        if monitor is None or not monitor.is_active:
+            return
+
         checked_at = datetime.now(timezone.utc)
         result = MonitorResult(
             monitor_id=monitor.id,
@@ -33,13 +56,16 @@ def run_check(monitor_id: int):
             error_message=error_message,
         )
         db.add(result)
+
         alert_event = update_monitor_state(
             db,
             monitor,
             is_success,
             error_message,
         )
+
         db.commit()
+
         logger.info(
             "Celery check completed: monitor_id=%s state=%s status_code=%s response_time_ms=%s",
             monitor.id,
@@ -47,6 +73,7 @@ def run_check(monitor_id: int):
             status_code,
             response_time_ms,
         )
+
     if alert_event is not None:
         incident_id, event = alert_event
         send_alert.delay(incident_id, event)
@@ -55,6 +82,7 @@ def run_check(monitor_id: int):
             incident_id,
             event,
         )
+
 @celery_app.task
 def cleanup_old_monitor_results():
     cutoff_time = datetime.now(timezone.utc) - timedelta(days=30)
